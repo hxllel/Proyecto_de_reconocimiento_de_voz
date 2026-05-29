@@ -133,4 +133,14 @@ def AcusticFrontEnd(inputSignal, fs=16000):
     delta = calcular_deltas(static_mfcc)
     delta_delta = calcular_deltas(delta)
 
-    return np.hstack((static_mfcc, delta, delta_delta))
+    features = np.hstack((static_mfcc, delta, delta_delta))
+
+    # ── CMVN por utterance ────────────────────────────────────────────────────
+    # Resta la media y divide por la desviación estándar de cada coeficiente,
+    # calculadas sobre todos los frames del utterance. Hace las features
+    # robustas a variaciones de canal y nivel de grabación.
+    mu    = features.mean(axis=0)
+    sigma = features.std(axis=0) + 1e-8   # evitar división por cero
+    features = (features - mu) / sigma
+
+    return features

@@ -11,11 +11,27 @@ import librosa
 import ast
 from multiprocessing import Pool, cpu_count
 
+# ── PyTorch y detección de CUDA ──
+try:
+    import torch
+    GPU_AVAILABLE = torch.cuda.is_available()
+    DEVICE = torch.device("cuda" if GPU_AVAILABLE else "cpu")
+    if GPU_AVAILABLE:
+        print(f"[AcousticModel] PyTorch CUDA disponible: {torch.cuda.get_device_name(0)}")
+    else:
+        print("[AcousticModel] PyTorch instalado pero CUDA no está disponible (usando CPU)")
+except ImportError:
+    torch = None
+    GPU_AVAILABLE = False
+    DEVICE = None
+    print("[AcousticModel] PyTorch no instalado (usando CPU)")
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuración
 # ─────────────────────────────────────────────────────────────────────────────
 CPU_BATCH_SIZE     = 16
 CONVERGENCIA_UMBRAL = 0.01   # early stopping: delta norma de means
+N_MIX              = 8       # número de mezclas gaussianas por estado HMM
 
 # VAD — detección de voz por energía de frame
 # Ajustar VAD_PERCENTIL si el corpus es muy ruidoso (subir) o muy limpio (bajar)
@@ -205,46 +221,86 @@ def _sil_frames_de(mfccs: np.ndarray) -> np.ndarray | None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _concatenar_modelos(secuencia_fonemas, inventario_hmms):
-    super_means = []
-    super_vars  = []
-    n_fonemas   = len(secuencia_fonemas)
-    total_states = n_fonemas * 3
-    super_A     = np.zeros((total_states, total_states))
+    """
+    Concatena modelos GMM-HMM. Cada estado tiene N_MIX mezclas gaussianas.
+    Retorna listas de (weights, means, vars) por estado y la matriz de transición.
+    """
+    super_weights = []  # lista de arrays (N_MIX,)
+    super_means   = []  # lista de arrays (N_MIX, D)
+    super_vars    = []  # lista de arrays (N_MIX, D)
+    n_fonemas     = len(secuencia_fonemas)
+    total_states  = n_fonemas * 3
+    super_A       = np.zeros((total_states, total_states))
 
     for idx, f in enumerate(secuencia_fonemas):
         hmm_f = inventario_hmms[f]
-        super_means.extend([s.tolist() for s in hmm_f['means']])
-        super_vars.extend([s.tolist()  for s in hmm_f['vars']])
+        for s in range(3):
+            super_weights.append(np.array(hmm_f['weights'][s], dtype=np.float64))
+            super_means.append(np.array(hmm_f['means'][s],   dtype=np.float64))
+            super_vars.append(np.array(hmm_f['vars'][s],     dtype=np.float64))
         offset = idx * 3
         super_A[offset:offset+3, offset:offset+3] = np.array(hmm_f['trans'])
         if idx < n_fonemas - 1:
             super_A[offset+2, offset+3] = 0.5
             super_A[offset+2, offset+2] = 0.5
 
-    return super_means, super_vars, super_A.tolist()
+    return super_weights, super_means, super_vars, super_A.tolist()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # HMM — Forward + Backward + Gamma
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _hmm_cpu(mfccs, pi, A, means, vars_):
-    T       = len(mfccs)
-    N       = len(means)
-    means_a = np.array(means, dtype=np.float64)
-    vars_a  = np.maximum(np.array(vars_, dtype=np.float64), 1e-6)
-    A_n     = np.array(A,     dtype=np.float64)
-    pi_n    = np.array(pi,    dtype=np.float64)
-    obs     = mfccs.astype(np.float64)
+def _gmm_log_emission(obs, weights_list, means_list, vars_list):
+    """
+    Calcula la log-emisión GMM para cada frame y cada estado.
+    obs           : (T, D)
+    weights_list  : lista de N arrays (K,)   — pesos de mezcla por estado
+    means_list    : lista de N arrays (K, D) — medias por estado
+    vars_list     : lista de N arrays (K, D) — varianzas por estado
+    Retorna log_B : (T, N)  log-probabilidad de emisión por frame y estado
+    """
+    T = len(obs)
+    N = len(weights_list)
+    log_B = np.full((T, N), -np.inf)
+    for n in range(N):
+        w = weights_list[n]                            # (K,)
+        m = means_list[n]                              # (K, D)
+        v = np.maximum(vars_list[n], 1e-6)             # (K, D)
+        # diff: (T, K, D)
+        diff = obs[:, np.newaxis, :] - m[np.newaxis, :, :]
+        # log-gaussian per component: (T, K)
+        log_gauss = -0.5 * (np.sum(np.log(2.0 * np.pi * v), axis=1)
+                            + np.sum(diff**2 / v, axis=2))
+        # log-mixture: log Σ_k w_k * N(o|m_k, v_k)  via log-sum-exp
+        log_wk = np.log(np.maximum(w, 1e-300))         # (K,)
+        log_comp = log_gauss + log_wk[np.newaxis, :]   # (T, K)
+        max_lc   = log_comp.max(axis=1, keepdims=True)
+        log_B[:, n] = (max_lc[:, 0]
+                       + np.log(np.sum(np.exp(log_comp - max_lc), axis=1)
+                                + 1e-300))
+    return log_B
 
-    # Log-emisión vectorizada (T, N)
-    diff  = obs[:, np.newaxis, :] - means_a[np.newaxis, :, :]
-    log_b = -0.5 * (np.log(2.0 * np.pi * vars_a) + diff**2 / vars_a)
-    log_B = log_b.sum(axis=2)
+
+def _hmm_cpu(mfccs, pi, A, weights, means, vars_):
+    """
+    Forward-Backward con emisión GMM.
+    weights/means/vars_: listas de N arrays por estado (ver _gmm_log_emission).
+    Retorna gamma (T, N) y también las responsabilidades de mezcla r (T, N, K)
+    para el paso-M del GMM.
+    """
+    T    = len(mfccs)
+    N    = len(means)
+    A_n  = np.array(A,  dtype=np.float64)
+    pi_n = np.array(pi, dtype=np.float64)
+    obs  = mfccs.astype(np.float64)
+
+    # ── Emisión GMM (T, N) ────────────────────────────────────────────────────
+    log_B = _gmm_log_emission(obs, weights, means, vars_)
     log_B -= log_B.max(axis=1, keepdims=True)
     B     = np.maximum(np.exp(log_B), 1e-300)
 
-    # Forward escalado
+    # ── Forward escalado ──────────────────────────────────────────────────────
     alpha     = np.empty((T, N), dtype=np.float64)
     scales    = np.empty(T,      dtype=np.float64)
     alpha[0]  = pi_n * B[0]
@@ -255,7 +311,7 @@ def _hmm_cpu(mfccs, pi, A, means, vars_):
         scales[t] = alpha[t].sum() or 1e-300
         alpha[t] /= scales[t]
 
-    # Backward con escala propia (no reutiliza scales del forward)
+    # ── Backward ──────────────────────────────────────────────────────────────
     beta      = np.empty((T, N), dtype=np.float64)
     beta[T-1] = 1.0
     for t in range(T-2, -1, -1):
@@ -264,42 +320,69 @@ def _hmm_cpu(mfccs, pi, A, means, vars_):
         s       = raw.sum() or 1e-300
         beta[t] = raw / s
 
-    # Gamma normalizado por fila
+    # ── Gamma de estado (T, N) ────────────────────────────────────────────────
     gamma_raw = np.maximum(alpha * beta, 0.0)
     row_sum   = np.maximum(gamma_raw.sum(axis=1, keepdims=True), 1e-300)
-    return gamma_raw / row_sum
+    gamma     = gamma_raw / row_sum   # (T, N)
+
+    # ── Responsabilidades de mezcla r[t, n, k] ────────────────────────────────
+    # r[t,n,k] = gamma[t,n] * posterior_k(o_t | estado n)
+    K = len(weights[0])
+    r = np.zeros((T, N, K), dtype=np.float64)
+    for n in range(N):
+        w = weights[n]                              # (K,)
+        m = means[n]                                # (K, D)
+        v = np.maximum(vars_[n], 1e-6)              # (K, D)
+        diff      = obs[:, np.newaxis, :] - m[np.newaxis, :, :]   # (T,K,D)
+        log_gauss = -0.5 * (np.sum(np.log(2*np.pi*v), axis=1)
+                            + np.sum(diff**2/v, axis=2))           # (T,K)
+        log_wk    = np.log(np.maximum(w, 1e-300))                  # (K,)
+        log_comp  = log_gauss + log_wk[np.newaxis, :]              # (T,K)
+        max_lc    = log_comp.max(axis=1, keepdims=True)
+        post      = np.exp(log_comp - max_lc)                      # (T,K)
+        post     /= post.sum(axis=1, keepdims=True) + 1e-300       # normalizar
+        r[:, n, :] = gamma[:, n:n+1] * post                       # (T,K)
+
+    return gamma, r
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Acumulación de estadísticas
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _acumular_cpu(mfccs, gamma, secuencia, s_means,
-                  fonemas_unicos, dimensiones_mfcc):
+def _acumular_cpu(mfccs, gamma, r, secuencia, fonemas_unicos, dimensiones_mfcc):
     """
-    Acumula sumas brutas ponderadas por gamma para Baum-Welch.
-    Retorna (loc_sum, loc_sq, loc_den) — sumas de primer y segundo momento
-    y denominador (masa gamma). La media y varianza se calculan en _merge_resultados
-    usando Var = E[x²] - E[x]² para obtener varianzas correctas.
+    Acumula estadísticas suficientes para el paso-M del GMM-HMM.
+    r : (T, N_super, K)  responsabilidades de mezcla (ya ponderadas por gamma).
+    Retorna (loc_wden, loc_sum, loc_sq, loc_den):
+      loc_wden[f][s][k] = Σ_t r[t,n,k]                (masa por mezcla)
+      loc_sum[f][s][k]  = Σ_t r[t,n,k] * o_t          (1er momento)
+      loc_sq[f][s][k]   = Σ_t r[t,n,k] * o_t²         (2do momento)
+      loc_den[f][s]     = Σ_t gamma[t,n]               (masa total del estado)
     """
-    obs = mfccs.astype(np.float64)
+    obs = mfccs.astype(np.float64)    # (T, D)
+    K   = r.shape[2]
 
-    loc_sum = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    loc_sq  = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    loc_den = {f: np.zeros((3, 1))                for f in fonemas_unicos}
+    loc_wden = {f: np.zeros((3, K))                for f in fonemas_unicos}
+    loc_sum  = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    loc_sq   = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    loc_den  = {f: np.zeros((3,))                  for f in fonemas_unicos}
 
     for idx_f, f in enumerate(secuencia):
         for s in range(3):
-            idx_super = idx_f * 3 + s
-            g_col     = gamma[:, idx_super]
-            g_sum     = g_col.sum()
+            n       = idx_f * 3 + s
+            rns     = r[:, n, :]                      # (T, K)
+            g_col   = gamma[:, n]                     # (T,)
+            g_sum   = g_col.sum()
             if g_sum < 1e-300:
                 continue
-            loc_sum[f][s] += (g_col[:, np.newaxis] * obs).sum(axis=0)
-            loc_sq[f][s]  += (g_col[:, np.newaxis] * obs**2).sum(axis=0)
-            loc_den[f][s] += g_sum
+            loc_den[f][s]     += g_sum
+            loc_wden[f][s]    += rns.sum(axis=0)      # (K,)
+            # (K, D) = r^T @ obs
+            loc_sum[f][s]     += rns.T @ obs
+            loc_sq[f][s]      += rns.T @ (obs**2)
 
-    return loc_sum, loc_sq, loc_den
+    return loc_wden, loc_sum, loc_sq, loc_den
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -316,35 +399,144 @@ def _acumular_cpu(mfccs, gamma, secuencia, s_means,
 def _worker_cpu_fb(args):
     (mfccs, secuencia, inventario_snap, fonemas_unicos, dimensiones_mfcc) = args
     mfccs = np.array(mfccs, dtype=np.float64)
+    K = N_MIX
 
-    # Acumuladores de sumas brutas (Σγ·o, Σγ·o², Σγ) — no promedios
-    sum_total = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    sq_total  = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    den_total = {f: np.zeros((3, 1))                for f in fonemas_unicos}
+    # Acumuladores GMM
+    wden_total = {f: np.zeros((3, K))                   for f in fonemas_unicos}
+    sum_total  = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    sq_total   = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    den_total  = {f: np.zeros((3,))                     for f in fonemas_unicos}
 
     # ── Baum-Welch sobre el audio completo (Embedded Training) ───────────────
-    # Prepend y append de SIL en la secuencia para alinear silencios de inicio y fin
     sec_completa = ['SIL'] + secuencia + ['SIL']
 
-    s_means, s_vars, s_A = _concatenar_modelos(sec_completa, inventario_snap)
+    s_weights, s_means, s_vars, s_A = _concatenar_modelos(sec_completa, inventario_snap)
     n_estados = len(s_means)
     pi        = np.zeros(n_estados)
     pi[0]     = 1.0
 
-    gamma = _hmm_cpu(mfccs, pi, s_A, s_means, s_vars)
+    gamma, r = _hmm_cpu(mfccs, pi, s_A, s_weights, s_means, s_vars)
 
-    loc_sum, loc_sq, loc_d = _acumular_cpu(
-        mfccs, gamma, sec_completa, s_means,
-        fonemas_unicos, dimensiones_mfcc
+    loc_wden, loc_sum, loc_sq, loc_d = _acumular_cpu(
+        mfccs, gamma, r, sec_completa, fonemas_unicos, dimensiones_mfcc
     )
 
-    # Acumular sumas brutas
     for f in fonemas_unicos:
-        sum_total[f] += loc_sum[f]
-        sq_total[f]  += loc_sq[f]
-        den_total[f] += loc_d[f]
+        wden_total[f] += loc_wden[f]
+        sum_total[f]  += loc_sum[f]
+        sq_total[f]   += loc_sq[f]
+        den_total[f]  += loc_d[f]
 
-    return sum_total, sq_total, den_total
+    return wden_total, sum_total, sq_total, den_total
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Funciones HMM en GPU (PyTorch CUDA)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _gmm_log_emission_gpu(obs_t, weights_t, means_t, vars_t):
+    """
+    Calcula la log-emisión GMM para cada frame y cada estado en GPU usando tensores.
+    obs_t     : (T, D)
+    weights_t : (N, K)
+    means_t   : (N, K, D)
+    vars_t    : (N, K, D)
+    """
+    # obs_t shape: (T, D) -> (T, 1, 1, D)
+    diff = obs_t.unsqueeze(1).unsqueeze(2) - means_t.unsqueeze(0)  # (T, N, K, D)
+    vars_expanded = vars_t.unsqueeze(0)  # (1, N, K, D)
+    
+    # log-gaussiana por componente: (T, N, K)
+    log_gauss = -0.5 * (
+        torch.sum(torch.log(2.0 * math.pi * vars_expanded), dim=-1)
+        + torch.sum(diff**2 / vars_expanded, dim=-1)
+    )
+    
+    # log-peso por componente: (1, N, K)
+    log_wk = torch.log(torch.clamp(weights_t, min=1e-300)).unsqueeze(0)
+    
+    log_comp = log_gauss + log_wk  # (T, N, K)
+    log_B = torch.logsumexp(log_comp, dim=-1)  # (T, N)
+    
+    return log_B, log_comp
+
+
+def _hmm_gpu(obs_t, pi_t, A_t, weights_t, means_t, vars_t):
+    """
+    Forward-Backward con emisión GMM en GPU.
+    """
+    T = obs_t.shape[0]
+    N = means_t.shape[0]
+
+    # Emisión GMM (T, N)
+    log_B, log_comp = _gmm_log_emission_gpu(obs_t, weights_t, means_t, vars_t)
+    log_B_scaled = log_B - log_B.max(dim=1, keepdim=True).values
+    B = torch.clamp(torch.exp(log_B_scaled), min=1e-300)
+
+    # Forward
+    alpha = torch.zeros((T, N), dtype=torch.float64, device=obs_t.device)
+    scales = torch.zeros(T, dtype=torch.float64, device=obs_t.device)
+    alpha[0] = pi_t * B[0]
+    scales[0] = alpha[0].sum().clamp(min=1e-300)
+    alpha[0] /= scales[0]
+    for t in range(1, T):
+        alpha[t] = (alpha[t-1] @ A_t) * B[t]
+        scales[t] = alpha[t].sum().clamp(min=1e-300)
+        alpha[t] /= scales[t]
+
+    # Backward
+    beta = torch.zeros((T, N), dtype=torch.float64, device=obs_t.device)
+    beta[T-1] = 1.0
+    for t in range(T-2, -1, -1):
+        raw = (A_t * (B[t+1] * beta[t+1])).sum(dim=1)
+        raw = torch.clamp(raw, min=0.0)
+        s = raw.sum().clamp(min=1e-300)
+        beta[t] = raw / s
+
+    # Gamma de estado (T, N)
+    gamma_raw = torch.clamp(alpha * beta, min=0.0)
+    row_sum = torch.clamp(gamma_raw.sum(dim=1, keepdim=True), min=1e-300)
+    gamma = gamma_raw / row_sum   # (T, N)
+
+    # Responsabilidades de mezcla r[t, n, k]
+    post = torch.softmax(log_comp, dim=-1)
+    r = gamma.unsqueeze(-1) * post
+
+    return gamma, r
+
+
+def _acumular_gpu(obs_t, gamma, r, secuencia, fonemas_unicos, dimensiones_mfcc, device):
+    """
+    Acumula estadísticas suficientes en GPU y las retorna en CPU (NumPy).
+    """
+    K = r.shape[2]
+    loc_wden = {f: torch.zeros((3, K), dtype=torch.float64, device=device) for f in fonemas_unicos}
+    loc_sum  = {f: torch.zeros((3, K, dimensiones_mfcc), dtype=torch.float64, device=device) for f in fonemas_unicos}
+    loc_sq   = {f: torch.zeros((3, K, dimensiones_mfcc), dtype=torch.float64, device=device) for f in fonemas_unicos}
+    loc_den  = {f: torch.zeros((3,), dtype=torch.float64, device=device) for f in fonemas_unicos}
+
+    obs_sq_t = obs_t ** 2
+
+    for idx_f, f in enumerate(secuencia):
+        for s in range(3):
+            n = idx_f * 3 + s
+            rns = r[:, n, :]        # (T, K)
+            g_col = gamma[:, n]     # (T,)
+            g_sum = g_col.sum()
+            if g_sum < 1e-300:
+                continue
+            loc_den[f][s]  += g_sum
+            loc_wden[f][s] += rns.sum(dim=0)
+            loc_sum[f][s]  += torch.mm(rns.t(), obs_t)
+            loc_sq[f][s]   += torch.mm(rns.t(), obs_sq_t)
+
+    # Transferir a CPU numpy
+    loc_wden_cpu = {f: loc_wden[f].cpu().numpy() for f in fonemas_unicos}
+    loc_sum_cpu  = {f: loc_sum[f].cpu().numpy() for f in fonemas_unicos}
+    loc_sq_cpu   = {f: loc_sq[f].cpu().numpy() for f in fonemas_unicos}
+    loc_den_cpu  = {f: loc_den[f].cpu().numpy() for f in fonemas_unicos}
+
+    return loc_wden_cpu, loc_sum_cpu, loc_sq_cpu, loc_den_cpu
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -353,35 +545,48 @@ def _worker_cpu_fb(args):
 
 def _merge_resultados(resultados, fonemas_unicos, dimensiones_mfcc):
     """
-    Combina sumas brutas de todos los audios y calcula medias y varianzas finales.
-    Usa la identidad Var = E[x²] - E[x]² para obtener varianzas correctas
-    respecto a la nueva media (no la media de la iteración anterior).
+    Paso-M del GMM-HMM: combina estadísticas suficientes de todos los audios
+    y actualiza pesos, medias y varianzas de cada mezcla.
     """
-    total_sum = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    total_sq  = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-    total_den = {f: np.zeros((3, 1))                for f in fonemas_unicos}
+    K = N_MIX
+    total_wden = {f: np.zeros((3, K))                   for f in fonemas_unicos}
+    total_sum  = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    total_sq   = {f: np.zeros((3, K, dimensiones_mfcc)) for f in fonemas_unicos}
+    total_den  = {f: np.zeros((3,))                     for f in fonemas_unicos}
 
-    for loc_sum, loc_sq, loc_den in resultados:
+    for loc_wden, loc_sum, loc_sq, loc_den in resultados:
         for f in fonemas_unicos:
-            total_sum[f] += loc_sum[f]
-            total_sq[f]  += loc_sq[f]
-            total_den[f] += loc_den[f]
+            total_wden[f] += loc_wden[f]
+            total_sum[f]  += loc_sum[f]
+            total_sq[f]   += loc_sq[f]
+            total_den[f]  += loc_den[f]
 
-    final_means = {}
-    final_vars  = {}
+    final_weights = {}
+    final_means   = {}
+    final_vars    = {}
     for f in fonemas_unicos:
-        final_means[f] = np.zeros((3, dimensiones_mfcc))
-        final_vars[f]  = np.zeros((3, dimensiones_mfcc))
+        final_weights[f] = np.zeros((3, K))
+        final_means[f]   = np.zeros((3, K, dimensiones_mfcc))
+        final_vars[f]    = np.full((3, K, dimensiones_mfcc), 1e-4)
         for s in range(3):
-            d = total_den[f][s, 0]
-            if d > 1e-300:
-                final_means[f][s] = total_sum[f][s] / d
-                final_vars[f][s]  = np.maximum(
-                    total_sq[f][s] / d - final_means[f][s]**2, 1e-4)
-            else:
-                final_vars[f][s] = np.ones(dimensiones_mfcc) * 1e-4
+            wden = total_wden[f][s]        # (K,)
+            den  = total_den[f][s]         # escalar
+            if den < 1e-300:
+                # sin datos: distribución uniforme, varianza unitaria
+                final_weights[f][s] = np.full(K, 1.0 / K)
+                continue
+            # Pesos normalizados
+            w = np.maximum(wden, 1e-300)
+            final_weights[f][s] = w / w.sum()
+            # Medias y varianzas por mezcla
+            for k in range(K):
+                if wden[k] > 1e-300:
+                    mu_k = total_sum[f][s, k] / wden[k]
+                    final_means[f][s, k]  = mu_k
+                    final_vars[f][s, k]   = np.maximum(
+                        total_sq[f][s, k] / wden[k] - mu_k**2, 1e-4)
 
-    return final_means, final_vars
+    return final_weights, final_means, final_vars
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -421,9 +626,14 @@ def _cargar_audio(args):
 def _delta_means(inv_anterior, inv_nuevo, fonemas_unicos):
     deltas = []
     for f in fonemas_unicos:
-        diff = (np.array(inv_nuevo[f]['means']) -
-                np.array(inv_anterior[f]['means']))
-        deltas.append(np.linalg.norm(diff))
+        # Para GMM, comparar la media de mezclas ponderada por sus pesos
+        w_new = np.array(inv_nuevo[f]['weights'])      # (3, K)
+        m_new = np.array(inv_nuevo[f]['means'])        # (3, K, D)
+        m_old = np.array(inv_anterior[f]['means'])     # (3, K, D)
+        # Media ponderada por estado: (3, D)
+        mu_new = (w_new[:, :, np.newaxis] * m_new).sum(axis=1)
+        mu_old = (w_new[:, :, np.newaxis] * m_old).sum(axis=1)
+        deltas.append(np.linalg.norm(mu_new - mu_old))
     return float(np.mean(deltas))
 
 
@@ -438,17 +648,16 @@ def _delta_means(inv_anterior, inv_nuevo, fonemas_unicos):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _viterbi_segmento(obs, fonemas, inventario):
-    """Viterbi sobre un único segmento de habla."""
+    """Viterbi sobre un único segmento de habla con emisión GMM."""
     T         = len(obs)
     N_estados = len(fonemas) * 3
 
-    all_means, all_vars = [], []
+    all_weights, all_means, all_vars = [], [], []
     for f in fonemas:
-        all_means.extend(inventario[f]['means'])
-        all_vars.extend(inventario[f]['vars'])
-
-    means_a = np.array(all_means, dtype=np.float64)
-    vars_a  = np.maximum(np.array(all_vars, dtype=np.float64), 1e-6)
+        for s in range(3):
+            all_weights.append(np.array(inventario[f]['weights'][s], dtype=np.float64))
+            all_means.append(np.array(inventario[f]['means'][s],     dtype=np.float64))
+            all_vars.append(np.array(inventario[f]['vars'][s],       dtype=np.float64))
 
     A = np.full((N_estados, N_estados), -np.inf)
     for idx_f, f in enumerate(fonemas):
@@ -461,9 +670,7 @@ def _viterbi_segmento(obs, fonemas, inventario):
         if idx_f < len(fonemas) - 1:
             A[offset+2, offset+3] = math.log(0.5)
 
-    diff  = obs[:, np.newaxis, :] - means_a[np.newaxis, :, :]
-    log_b = -0.5 * (np.log(2.0 * np.pi * vars_a) + diff**2 / vars_a)
-    log_B = log_b.sum(axis=2)
+    log_B = _gmm_log_emission(obs, all_weights, all_means, all_vars)
     log_B -= log_B.max(axis=1, keepdims=True)
 
     vit    = np.full((T, N_estados), -np.inf)
@@ -596,46 +803,38 @@ def _wer(referencia: list, hipotesis: list) -> float:
 def _viterbi_phone_loop(obs, inventario, fonemas_unicos, log_ins_pen=-2.0):
     """
     Decodificador de Viterbi con topología de Phone Loop (ergódica/estrella).
-    Permite transiciones libres entre cualquier par de fonemas.
+    Emisión GMM de N_MIX mezclas por estado.
     """
     T = len(obs)
     P = len(fonemas_unicos)
     N_estados = P * 3
 
-    # Construir medias y varianzas de todos los estados del HMM
-    all_means = []
-    all_vars = []
+    # Construir pesos, medias y varianzas GMM de todos los estados
+    all_weights, all_means, all_vars = [], [], []
     for f in fonemas_unicos:
-        all_means.extend(inventario[f]["means"])
-        all_vars.extend(inventario[f]["vars"])
-    means_a = np.array(all_means, dtype=np.float64)
-    vars_a = np.maximum(np.array(all_vars, dtype=np.float64), 1e-6)
+        for s in range(3):
+            all_weights.append(np.array(inventario[f]['weights'][s], dtype=np.float64))
+            all_means.append(np.array(inventario[f]['means'][s],     dtype=np.float64))
+            all_vars.append(np.array(inventario[f]['vars'][s],       dtype=np.float64))
 
     # Matriz de transición del Phone Loop HMM
-    # A[i, j] = log P(estado_i -> estado_j)
     A = np.full((N_estados, N_estados), -np.inf)
     for idx_f, f in enumerate(fonemas_unicos):
-        trans = np.array(inventario[f]["trans"], dtype=np.float64)
+        trans  = np.array(inventario[f]['trans'], dtype=np.float64)
         offset = idx_f * 3
-        
-        # Transiciones internas del HMM de 3 estados del fonema f
-        A[offset + 0, offset + 0] = math.log(trans[0, 0]) if trans[0, 0] > 0 else -np.inf
-        A[offset + 0, offset + 1] = math.log(trans[0, 1]) if trans[0, 1] > 0 else -np.inf
-        A[offset + 1, offset + 1] = math.log(trans[1, 1]) if trans[1, 1] > 0 else -np.inf
-        A[offset + 1, offset + 2] = math.log(trans[1, 2]) if trans[1, 2] > 0 else -np.inf
-        
-        # El estado 2 de f puede transicionar a sí mismo (0.5) o al estado 0 de CUALQUIER fonema (0.5 / P)
-        A[offset + 2, offset + 2] = math.log(0.5)
+        A[offset+0, offset+0] = math.log(trans[0,0]) if trans[0,0] > 0 else -np.inf
+        A[offset+0, offset+1] = math.log(trans[0,1]) if trans[0,1] > 0 else -np.inf
+        A[offset+1, offset+1] = math.log(trans[1,1]) if trans[1,1] > 0 else -np.inf
+        A[offset+1, offset+2] = math.log(trans[1,2]) if trans[1,2] > 0 else -np.inf
+        A[offset+2, offset+2] = math.log(0.5)
         for dest_idx in range(P):
-            A[offset + 2, dest_idx * 3] = math.log(0.5 / P) + log_ins_pen
+            A[offset+2, dest_idx*3] = math.log(0.5 / P) + log_ins_pen
 
-    # Log-emisiones vectorizadas (T, N_estados)
-    diff = obs[:, np.newaxis, :] - means_a[np.newaxis, :, :]
-    log_b = -0.5 * (np.log(2.0 * np.pi * vars_a) + diff**2 / vars_a)
-    log_B = log_b.sum(axis=2)
+    # Log-emisiones GMM vectorizadas (T, N_estados)
+    log_B = _gmm_log_emission(obs, all_weights, all_means, all_vars)
     log_B -= log_B.max(axis=1, keepdims=True)
 
-    # Inicialización de probabilidades (empezar en SIL si está disponible)
+    # Inicialización
     pi = np.full(N_estados, -np.inf)
     if 'SIL' in fonemas_unicos:
         sil_idx = fonemas_unicos.index('SIL')
@@ -645,23 +844,21 @@ def _viterbi_phone_loop(obs, inventario, fonemas_unicos, log_ins_pen=-2.0):
             pi[q * 3] = math.log(1.0 / P)
 
     viterbi = np.full((T, N_estados), -np.inf)
-    backtr = np.zeros((T, N_estados), dtype=np.int32)
+    backtr  = np.zeros((T, N_estados), dtype=np.int32)
     viterbi[0] = pi + log_B[0]
 
-    # Recursión
     for t in range(1, T):
-        prev = viterbi[t - 1, :, np.newaxis] + A  # (N, N)
+        prev      = viterbi[t-1, :, np.newaxis] + A
         best_prev = prev.max(axis=0)
         best_from = prev.argmax(axis=0)
         viterbi[t] = best_prev + log_B[t]
-        backtr[t] = best_from
+        backtr[t]  = best_from
 
-    # Traceback
-    ultimo_estado = int(np.argmax(viterbi[T - 1]))
-    score = float(viterbi[T - 1, ultimo_estado])
+    ultimo_estado = int(np.argmax(viterbi[T-1]))
+    score         = float(viterbi[T-1, ultimo_estado])
 
     camino = [ultimo_estado]
-    for t in range(T - 1, 0, -1):
+    for t in range(T-1, 0, -1):
         camino.append(int(backtr[t, camino[-1]]))
     camino.reverse()
 
@@ -752,7 +949,7 @@ def validar(inventario, lexico, fonemas_unicos,
 
     # ── Snapshot del inventario y reconocimiento ───────────────────────────────
     inventario_snap = {
-        f: {k: inventario[f][k].copy() for k in ('means','vars','trans')}
+        f: {k: inventario[f][k].copy() for k in ('weights','means','vars','trans')}
         for f in fonemas_unicos
     }
 
@@ -800,7 +997,7 @@ def Entrenamiento():
         on_bad_lines='skip'
     ).reset_index(drop=True)
 
-    MAX_LENGTH   = 5000  # Audios a importar y entrenar por iteración
+    MAX_LENGTH   = 10000  # Audios a importar y entrenar por iteración
     total_audios = len(metadata)
     print(f"Total audios disponibles en el corpus: {total_audios}")
     print(f"Audios por iteración (MAX_LENGTH): {MAX_LENGTH}")
@@ -817,9 +1014,10 @@ def Entrenamiento():
 
     inventario = {
         f: {
-            'means': np.zeros((3, dimensiones_mfcc)),
-            'vars':  np.ones((3, dimensiones_mfcc)),
-            'trans': np.array([[0.5,0.5,0.0],[0.0,0.5,0.5],[0.0,0.0,1.0]])
+            'weights': np.full((3, N_MIX), 1.0 / N_MIX),          # pesos uniformes
+            'means':   np.random.randn(3, N_MIX, dimensiones_mfcc) * 0.1,  # pequeña perturbación
+            'vars':    np.ones((3, N_MIX, dimensiones_mfcc)),
+            'trans':   np.array([[0.5,0.5,0.0],[0.0,0.5,0.5],[0.0,0.0,1.0]])
         }
         for f in fonemas_unicos
     }
@@ -840,15 +1038,26 @@ def Entrenamiento():
             try:
                 with open(ckpt_path, 'rb') as fh:
                     inventario_cargado = pickle.load(fh)
-                if inventario_cargado['SIL']['means'].shape[1] == dimensiones_mfcc:
+                sil = inventario_cargado['SIL']
+                # Verificar que el checkpoint sea GMM (shape 3D) y dimensiones correctas
+                means_ok = (sil['means'].ndim == 3
+                            and sil['means'].shape[0] == 3
+                            and sil['means'].shape[1] == N_MIX
+                            and sil['means'].shape[2] == dimensiones_mfcc)
+                if means_ok and 'weights' in sil:
                     inventario = inventario_cargado
                     inicio_iter = it + 1
-                    print(f"✓ Reanudando desde checkpoint: {ckpt_path} (Siguiente iteración: {inicio_iter})")
+                    print(f"✓ Reanudando desde checkpoint GMM: {ckpt_path} (Siguiente iteración: {inicio_iter})")
                     inventario_prev = {
-                        f: {'means': inventario[f]['means'].copy()}
+                        f: {
+                            'means':   inventario[f]['means'].copy(),
+                            'weights': inventario[f]['weights'].copy(),
+                        }
                         for f in fonemas_unicos
                     }
                     break
+                else:
+                    print(f"  Checkpoint {ckpt_path} es de formato antiguo (sin GMM) — ignorando.")
             except Exception as e:
                 print(f"Error al cargar checkpoint {ckpt_path}: {e}")
 
@@ -857,7 +1066,7 @@ def Entrenamiento():
     pool_hmm = Pool(processes=n_hmm_workers)
 
     try:
-        for iteration in range(inicio_iter, 50):
+        for iteration in range(inicio_iter, 12):
             print(f"\n{'='*60}\nIteración {iteration}\n{'='*60}")
 
             # ── FASE 1: Carga de MAX_LENGTH audios nuevos por iteración ────────
@@ -895,11 +1104,11 @@ def Entrenamiento():
 
             # ── FASE 2: Bootstrap (iteración 0) ───────────────────────────────
             if iteration == 0:
-                print("Bootstrap (alineación uniforme por audio completo)...")
+                print("Bootstrap GMM (alineación uniforme → inicializar mezclas con perturbación)...")
 
-                acum_means = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-                acum_vars  = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
-                acum_den   = {f: np.zeros((3, 1))               for f in fonemas_unicos}
+                acum_sum = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
+                acum_sq  = {f: np.zeros((3, dimensiones_mfcc)) for f in fonemas_unicos}
+                acum_den = {f: np.zeros((3,))                  for f in fonemas_unicos}
 
                 for idx_audio, mfccs, secuencia in trabajos:
                     mfccs = np.array(mfccs, dtype=np.float64)
@@ -920,25 +1129,33 @@ def Entrenamiento():
                             pedazo = mfccs[inicio:fin]
                             if len(pedazo) == 0:
                                 continue
-                            acum_means[f][s] += pedazo.sum(axis=0)
-                            acum_den[f][s]   += len(pedazo)
-                            acum_vars[f][s]  += (pedazo**2).sum(axis=0)
+                            acum_sum[f][s] += pedazo.sum(axis=0)
+                            acum_den[f][s] += len(pedazo)
+                            acum_sq[f][s]  += (pedazo**2).sum(axis=0)
 
+                # Calcular media/varianza global por estado y perturbar para crear K mezclas
                 for f in fonemas_unicos:
                     for s in range(3):
-                        d = acum_den[f][s, 0]
+                        d = acum_den[f][s]
                         if d > 1e-300:
-                            inventario[f]['means'][s] = acum_means[f][s] / d
-                            inventario[f]['vars'][s]  = np.maximum(
-                                acum_vars[f][s] / d - inventario[f]['means'][s]**2, 1e-4)
-                del acum_means, acum_vars, acum_den
+                            mu_g  = acum_sum[f][s] / d
+                            var_g = np.maximum(acum_sq[f][s] / d - mu_g**2, 1e-4)
+                        else:
+                            mu_g  = np.zeros(dimensiones_mfcc)
+                            var_g = np.ones(dimensiones_mfcc)
+                        # Inicializar K mezclas: media global + pequeña perturbación
+                        sigma_g = np.sqrt(var_g)
+                        for k in range(N_MIX):
+                            perturb = np.random.randn(dimensiones_mfcc) * 0.2 * sigma_g
+                            inventario[f]['means'][s, k] = mu_g + perturb
+                            inventario[f]['vars'][s, k]  = var_g
+                        inventario[f]['weights'][s] = np.full(N_MIX, 1.0 / N_MIX)
+                del acum_sum, acum_sq, acum_den
 
             else:
                 # ── FASE 2: Baum-Welch completo (iteración 1+) ────────────────
-                print("Forward/Backward completo (paralelo, HMM pool persistente)...")
-
                 inventario_snap = {
-                    f: {k: inventario[f][k].copy() for k in ('means','vars','trans')}
+                    f: {k: inventario[f][k].copy() for k in ('weights','means','vars','trans')}
                     for f in fonemas_unicos
                 }
 
@@ -949,22 +1166,56 @@ def Entrenamiento():
                 ]
 
                 todos_resultados = []
-                for i in range(0, len(tareas_fb), CPU_BATCH_SIZE):
-                    sub      = tareas_fb[i:i + CPU_BATCH_SIZE]
-                    parciales = pool_hmm.map(_worker_cpu_fb, sub)
-                    todos_resultados.extend(parciales)
-                    print(f"  Batch {i//CPU_BATCH_SIZE+1}/"
-                          f"{math.ceil(len(tareas_fb)/CPU_BATCH_SIZE)} listo")
+                if GPU_AVAILABLE:
+                    print("Forward/Backward completo (GPU, PyTorch CUDA)...")
+                    for idx, (mfccs, secuencia, snap, f_unicos, dim_mfcc) in enumerate(tareas_fb):
+                        sec_completa = ['SIL'] + secuencia + ['SIL']
+                        s_weights, s_means, s_vars, s_A = _concatenar_modelos(sec_completa, snap)
+                        
+                        # Convertir a tensores GPU
+                        obs_t = torch.tensor(mfccs, dtype=torch.float64, device=DEVICE)
+                        weights_t = torch.tensor(np.stack(s_weights), dtype=torch.float64, device=DEVICE)
+                        means_t = torch.tensor(np.stack(s_means), dtype=torch.float64, device=DEVICE)
+                        vars_t = torch.tensor(np.stack(s_vars), dtype=torch.float64, device=DEVICE)
+                        A_t = torch.tensor(s_A, dtype=torch.float64, device=DEVICE)
+                        
+                        n_estados = len(s_means)
+                        pi = np.zeros(n_estados)
+                        pi[0] = 1.0
+                        pi_t = torch.tensor(pi, dtype=torch.float64, device=DEVICE)
+                        
+                        gamma_t, r_t = _hmm_gpu(obs_t, pi_t, A_t, weights_t, means_t, vars_t)
+                        
+                        wden_t, sum_t, sq_t, den_t = _acumular_gpu(
+                            obs_t, gamma_t, r_t, sec_completa, f_unicos, dim_mfcc, DEVICE
+                        )
+                        todos_resultados.append((wden_t, sum_t, sq_t, den_t))
+                        
+                        if (idx + 1) % 500 == 0 or (idx + 1) == len(tareas_fb):
+                            print(f"  Procesados {idx+1}/{len(tareas_fb)} audios en GPU")
+                else:
+                    print("Forward/Backward completo (paralelo, HMM pool persistente CPU)...")
+                    for i in range(0, len(tareas_fb), CPU_BATCH_SIZE):
+                        sub       = tareas_fb[i:i + CPU_BATCH_SIZE]
+                        parciales = pool_hmm.map(_worker_cpu_fb, sub)
+                        todos_resultados.extend(parciales)
+                        print(f"  Batch {i//CPU_BATCH_SIZE+1}/"
+                              f"{math.ceil(len(tareas_fb)/CPU_BATCH_SIZE)} listo")
+
                 del tareas_fb, inventario_snap
 
-                final_means, final_vars = _merge_resultados(
+                final_weights, final_means, final_vars = _merge_resultados(
                     todos_resultados, fonemas_unicos, dimensiones_mfcc)
                 del todos_resultados
 
                 for f in fonemas_unicos:
-                    inventario[f]['means'] = final_means[f]
-                    inventario[f]['vars']  = final_vars[f]
-                del final_means, final_vars
+                    inventario[f]['weights'] = final_weights[f]
+                    inventario[f]['means']   = final_means[f]
+                    inventario[f]['vars']    = final_vars[f]
+                del final_weights, final_means, final_vars
+
+                if GPU_AVAILABLE:
+                    torch.cuda.empty_cache()
 
                 print(f"  Total procesados: {len(trabajos)} audios")
 
@@ -988,7 +1239,10 @@ def Entrenamiento():
                     break
 
             inventario_prev = {
-                f: {'means': inventario[f]['means'].copy()}
+                f: {
+                    'means':   inventario[f]['means'].copy(),
+                    'weights': inventario[f]['weights'].copy(),
+                }
                 for f in fonemas_unicos
             }
 
@@ -996,8 +1250,9 @@ def Entrenamiento():
             with open(f"inventario_iter{iteration}.pkl", 'wb') as fh:
                 pickle.dump(inventario, fh)
             print(f"Checkpoint: inventario_iter{iteration}.pkl")
-            print(f"  SIL means[0]  = {inventario['SIL']['means'][0][:5]} ...")
-            print(f"  A   means[0]  = {inventario['A']['means'][0][:5]} ...")
+            print(f"  SIL means[0,0] = {inventario['SIL']['means'][0, 0, :5]} ...")
+            print(f"  A   means[0,0] = {inventario['A']['means'][0, 0, :5]} ...")
+            print(f"  SIL weights[0] = {inventario['SIL']['weights'][0]} ...")
 
             # ── Validación (caché: solo carga audios en la primera llamada) ───
             wer = validar(inventario, lexico, fonemas_unicos,
