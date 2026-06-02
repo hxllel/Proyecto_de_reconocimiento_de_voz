@@ -1066,7 +1066,7 @@ def Entrenamiento():
     pool_hmm = Pool(processes=n_hmm_workers)
 
     try:
-        for iteration in range(inicio_iter, 12):
+        for iteration in range(inicio_iter, 16):
             print(f"\n{'='*60}\nIteración {iteration}\n{'='*60}")
 
             # ── FASE 1: Carga de MAX_LENGTH audios nuevos por iteración ────────
