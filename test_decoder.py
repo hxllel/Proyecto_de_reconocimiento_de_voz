@@ -12,8 +12,10 @@ def run_tests():
     
     ruta_hmm = "hmm_lenguaje.pkl"
     ruta_lexico = "lexicon.csv"
-    ruta_audio = "./test_audios/grabacion.wav"
-    
+    #ruta_audio = "./test_audios/common_voice_es_18306544.mp3"
+    #ruta_audio = "./test_audios/common_voice_es_18306545.mp3"
+    #ruta_audio = "./test_audios/common_voice_es_18306547.mp3"
+    ruta_audio = "./test_audios/common_voice_es_18306592.mp3"
     print(f"Acoustic model path: {ruta_acustico}")
     print(f"HMM language model path: {ruta_hmm}")
     print(f"Lexicon path: {ruta_lexico}")
