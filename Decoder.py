@@ -543,91 +543,303 @@ def reconocer(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def reconocer_guiado(
-    ruta_audio:  str,
-    inventario:  dict,
-    hmm:         HMMLenguaje,
-    lexico:      dict,
-    beam_size:   int   = 10,
-    lambda_lm:   float = 0.5,
-    max_palabras: int  = 30,
-    verbose:     bool  = True,
+    ruta_audio:   str,
+    inventario:   dict,
+    hmm:          "HMMLenguaje",
+    lexico:       dict,
+    beam_size:    int   = 10,
+    lambda_lm:    float = 0.5,
+    max_palabras: int   = 30,
+    verbose:      bool  = True,
 ) -> str:
     """
-    Decodificación con beam search a nivel de palabra.
+    Decodificación guiada por léxico con rescoring acústico + LM.
+
     """
+    import math
+    import numpy as np
+
+    # ── 0. Carga de audio y extracción de features ─────────────────────────
     if verbose:
         print(f"[Guiado] Cargando audio: {ruta_audio}")
     audio = cargar_audio(ruta_audio)
-    obs   = extraer_mfcc(audio)
+    obs   = extraer_mfcc(audio)          # (T, 39)
     T     = len(obs)
+    fonemas_unicos = list(inventario.keys())
     if verbose:
         print(f"         Frames: {T}")
 
-    # Pre-calcular score acústico para cada palabra del léxico
+    # ── 1. Phone Loop Viterbi → alineación fonémica ────────────────────────
     if verbose:
-        print("         Pre-calculando scores acústicos por palabra...")
+        print("         Ejecutando Phone Loop Viterbi...")
+    _, alineacion = _viterbi_phone_loop(
+        obs, inventario, fonemas_unicos, log_ins_pen=-2.0
+    )
 
-    cache_score: dict[str, float] = {}
+    # Colapsar repeticiones consecutivas
+    fonemas_seq = []
+    prev_f = None
+    for f in alineacion:
+        if f != prev_f:
+            fonemas_seq.append(f)
+            prev_f = f
+    # Quitar silencios de borde
+    while fonemas_seq and fonemas_seq[0] == 'SIL':
+        fonemas_seq.pop(0)
+    while fonemas_seq and fonemas_seq[-1] == 'SIL':
+        fonemas_seq.pop()
 
-    def score_palabra(palabra: str) -> float:
-        if palabra in cache_score:
-            return cache_score[palabra]
-        fonemas = lexico.get(palabra)
-        if not fonemas:
-            cache_score[palabra] = -1e9
-            return -1e9
-        sc, _ = _viterbi_fonemico(obs, fonemas, inventario)
-        cache_score[palabra] = sc
-        return sc
+    if not fonemas_seq:
+        if verbose:
+            print("         Sin fonemas detectados.")
+        return ""
 
-    # Beam: lista de (score_total, palabras, frame_actual)
-    beam = [(0.0, [], 0)]
+    if verbose:
+        print(f"         Fonemas colapsados ({len(fonemas_seq)}): {' '.join(fonemas_seq)}")
 
-    for step in range(max_palabras):
-        nuevas = []
-        for score_total, palabras_hasta_ahora, frame_inicio in beam:
-            anterior = palabras_hasta_ahora[-1] if palabras_hasta_ahora else "<s>"
+    n = len(fonemas_seq)
 
-            # Obtener candidatos basados en el modelo de lenguaje
-            candidatos = obtener_candidatos(anterior, hmm, lexico, top_n=beam_size * 5)
+    # ── 2. Mapa fonema → frames: estimar cuántos frames corresponden
+    #       a cada posición de la secuencia colapsada ────────────────────────
+    # Contar cuántos frames de la alineación original pertenecen a cada
+    # emisión del fonema colapsado → nos da límites de frames por fonema.
+    frame_boundaries = []   # frame_boundaries[i] = (frame_ini, frame_fin) del fonema i
+    col_idx = 0             # índice en fonemas_seq
+    run_start = 0
+    prev_f = None
+    for t, f in enumerate(alineacion):
+        if f != prev_f:
+            if prev_f is not None and prev_f != 'SIL':
+                # Este bloque prev_f ya terminó
+                # pero la secuencia colapsada no tiene SIL internos aquí
+                pass
+            prev_f = f
+    # Reconstruir límites de frames por posición en fonemas_seq
+    # (sin SIL de borde, como en fonemas_seq)
+    _seq_nob = []   # alineación sin SIL de borde (misma que fonemas_seq)
+    _in_content = False
+    _last_content = len(alineacion) - 1
+    for t in range(len(alineacion) - 1, -1, -1):
+        if alineacion[t] != 'SIL':
+            _last_content = t
+            break
+    for t, f in enumerate(alineacion):
+        if not _in_content and f == 'SIL':
+            continue
+        if t > _last_content:
+            break
+        _in_content = True
+        _seq_nob.append((t, f))
 
-            for palabra in candidatos:
-                if palabra in ("</s>", "<s>"):
+    # Construir bloques colapsados con rangos de frames
+    frame_ranges = []   # frame_ranges[i] = (t_ini, t_fin) para fonemas_seq[i]
+    if _seq_nob:
+        cur_f   = _seq_nob[0][1]
+        cur_ini = _seq_nob[0][0]
+        for t, f in _seq_nob[1:]:
+            if f != cur_f:
+                frame_ranges.append((cur_ini, t - 1))
+                cur_f   = f
+                cur_ini = t
+        frame_ranges.append((cur_ini, _seq_nob[-1][0]))
+
+    # frame_ranges[i] = rango de frames del fonema colapsado i
+    # Para una palabra que cubre fonemas_seq[i:j],
+    # los frames son [frame_ranges[i][0], frame_ranges[j-1][1]]
+
+    # ── 3. Léxico inverso (primer fonema → candidatas) ─────────────────────
+    lexico_inv: dict[str, list[tuple[str, list[str]]]] = {}
+    for palabra, fons in lexico.items():
+        if fons:
+            lexico_inv.setdefault(fons[0], []).append((palabra, fons))
+
+    # ── 4. Tolerancia fonémica: distancia de edición simple ───────────────
+    tol = 1   # max sustituciones/eliminaciones permitidas
+
+    def _edit_dist(a: list, b: list) -> int:
+        """Distancia de edición (Levenshtein) entre dos listas."""
+        la, lb = len(a), len(b)
+        dp = list(range(lb + 1))
+        for i in range(1, la + 1):
+            prev, dp[0] = dp[0], i
+            for j in range(1, lb + 1):
+                tmp = dp[j]
+                if a[i-1] == b[j-1]:
+                    dp[j] = prev
+                else:
+                    dp[j] = 1 + min(prev, dp[j], dp[j-1])
+                prev = tmp
+        return dp[lb]
+
+    # ── 5. Beam Search DP ──────────────────────────────────────────────────
+    # Estado: (costo_acumulado, n_palabras, lista_palabras)
+    # beam[i] = lista de estados que llegan a la posición fonémica i
+    if verbose:
+        print(f"         Beam Search con scores AM+LM (beam={beam_size}, tol={tol})...")
+
+    # beam[i]: list of [cost_float, n_words_int, words_list]
+    beam: list = [None] * (n + 1)
+    beam[0] = [[0.0, 0, []]]
+
+    for i in range(n):
+        if beam[i] is None:
+            continue
+
+        # Podar al tamaño del beam
+        if len(beam[i]) > beam_size:
+            beam[i].sort(key=lambda x: x[0])
+            beam[i] = beam[i][:beam_size]
+
+        primer = fonemas_seq[i]
+
+        # Saltar SIL sin costo
+        if primer == 'SIL':
+            if beam[i + 1] is None:
+                beam[i + 1] = []
+            for entry in beam[i]:
+                beam[i + 1].append(list(entry))
+            continue
+
+        # Candidatas: palabras cuyo primer fonema = primer (o fonemas similares)
+        candidatas_exactas = lexico_inv.get(primer, [])
+
+        # También buscar con el fonema siguiente si hay confusión fonémica frecuente
+        # (el phone-loop puede confundir fonemas adyacentes)
+        candidatas_fuzzy = []
+        if tol > 0:
+            # Buscar palabras que empiecen con cualquier fonema pero encajen
+            # con tol=1 en el segmento
+            for f_alt, cands in lexico_inv.items():
+                if f_alt == primer:
                     continue
-                if palabra not in lexico:
+                for (palabra, fons) in cands:
+                    j = i + len(fons)
+                    if j > n:
+                        continue
+                    if _edit_dist(fonemas_seq[i:j], fons) <= tol:
+                        candidatas_fuzzy.append((palabra, fons, 1))  # penalización por fuzzy
+
+        for (palabra, fons) in candidatas_exactas:
+            j = i + len(fons)
+            if j > n:
+                continue
+
+            # Verificar: match exacto O dentro de tolerancia
+            seg = fonemas_seq[i:j]
+            ed = _edit_dist(seg, fons)
+            if ed > tol:
+                continue
+
+            # Score acústico AM: Viterbi fonémico sobre los frames de esta palabra
+            if frame_ranges and i < len(frame_ranges) and (j-1) < len(frame_ranges):
+                t_ini = frame_ranges[i][0]
+                t_fin = frame_ranges[j - 1][1]
+                obs_seg = obs[t_ini : t_fin + 1]
+            else:
+                # fallback: dividir frames uniformemente
+                t_ini = int(i / n * T)
+                t_fin = int(j / n * T)
+                obs_seg = obs[t_ini:t_fin + 1]
+
+            if len(obs_seg) >= 3:
+                am_score, _ = _viterbi_fonemico(obs_seg, fons, inventario)
+                # Normalizar por número de frames para que palabras largas
+                # no sean penalizadas por tener más frames
+                am_cost = -am_score / max(len(obs_seg), 1)
+            else:
+                am_cost = 50.0   # muy poco audio → penalizar
+
+            for entry in beam[i]:
+                prev_cost, n_words, prev_words = entry
+                if n_words >= max_palabras:
                     continue
 
-                sc_ac = score_palabra(palabra)
-                
-                # Calcular probabilidad del lenguaje P(palabra | anterior)
-                if anterior == "<s>":
+                # LM score
+                anterior = prev_words[-1] if prev_words else None
+                if anterior is None:
                     p_lm = hmm.prob_palabra(palabra, pos_anterior=None)
                 else:
                     pos_prev = pos_tag_cached(anterior)
                     p_lm = hmm.prob_palabra(palabra, pos_anterior=pos_prev)
-                
-                sc_lm = math.log(max(p_lm, 1e-20))
-                
-                nuevo_score = score_total + sc_ac + lambda_lm * sc_lm
-                nuevas.append((nuevo_score, palabras_hasta_ahora + [palabra], 0))
+                lm_cost = -math.log(max(p_lm, 1e-20))
 
-        if not nuevas:
-            break
+                # Penalización por fuzzy match
+                fuzzy_pen = ed * 2.0
 
-        # Mantener solo el beam
-        nuevas.sort(key=lambda x: -x[0])
-        beam = nuevas[:beam_size]
+                # Costo combinado: AM es más fiable, LM es regularizador
+                new_cost = prev_cost + am_cost + lambda_lm * lm_cost + fuzzy_pen
 
-        if verbose and step < 3:
-            top = beam[0]
-            print(f"         Paso {step+1}: '{' '.join(top[1])}'  score={top[0]:.2f}")
+                if beam[j] is None:
+                    beam[j] = []
+                beam[j].append([new_cost, n_words + 1, prev_words + [palabra]])
 
-    mejor = beam[0][1] if beam else []
-    resultado = " ".join(mejor)
+        # Fuzzy candidatas externas (fonema inicial diferente)
+        for (palabra, fons, _) in candidatas_fuzzy:
+            j = i + len(fons)
+            if j > n:
+                continue
+            if frame_ranges and i < len(frame_ranges) and (j-1) < len(frame_ranges):
+                t_ini = frame_ranges[i][0]
+                t_fin = frame_ranges[j - 1][1]
+                obs_seg = obs[t_ini : t_fin + 1]
+            else:
+                t_ini = int(i / n * T)
+                t_fin = int(j / n * T)
+                obs_seg = obs[t_ini:t_fin + 1]
+
+            if len(obs_seg) >= 3:
+                am_score, _ = _viterbi_fonemico(obs_seg, fons, inventario)
+                am_cost = -am_score / max(len(obs_seg), 1)
+            else:
+                am_cost = 50.0
+
+            for entry in beam[i]:
+                prev_cost, n_words, prev_words = entry
+                if n_words >= max_palabras:
+                    continue
+                anterior = prev_words[-1] if prev_words else None
+                if anterior is None:
+                    p_lm = hmm.prob_palabra(palabra, pos_anterior=None)
+                else:
+                    pos_prev = pos_tag_cached(anterior)
+                    p_lm = hmm.prob_palabra(palabra, pos_anterior=pos_prev)
+                lm_cost = -math.log(max(p_lm, 1e-20))
+                ed2 = _edit_dist(fonemas_seq[i:j], fons)
+                fuzzy_pen = ed2 * 2.0
+                new_cost = prev_cost + am_cost + lambda_lm * lm_cost + fuzzy_pen
+                if beam[j] is None:
+                    beam[j] = []
+                beam[j].append([new_cost, n_words + 1, prev_words + [palabra]])
+
+        # Fallback: saltar fonema desconocido (costo alto, para que sea último recurso)
+        skip_cost = 15.0
+        if beam[i + 1] is None:
+            beam[i + 1] = []
+        for entry in beam[i]:
+            prev_cost, n_words, prev_words = entry
+            beam[i + 1].append([prev_cost + skip_cost, n_words, prev_words])
+
+    # ── 6. Extraer mejor hipótesis (desde posición más avanzada) ──────────
+    mejor_palabras: list[str] = []
+    mejor_costo = float('inf')
+
+    # Buscar desde n hacia 0, preferir posiciones más avanzadas
+    for pos in range(n, max(n - 5, -1), -1):
+        if beam[pos] is not None and beam[pos]:
+            beam[pos].sort(key=lambda x: x[0])
+            cand_cost, _, cand_words = beam[pos][0]
+            if cand_words:   # evitar retornar lista vacía
+                mejor_palabras = cand_words
+                mejor_costo    = cand_cost
+                if verbose:
+                    print(f"         Mejor hipótesis en posición {pos}/{n} "
+                          f"(costo={mejor_costo:.2f}, {len(mejor_palabras)} palabras)")
+                break
+
+    resultado = " ".join(mejor_palabras)
     if verbose:
         print(f"\n  > Transcripción guiada: '{resultado}'\n")
     return resultado
-
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Utilidad: siguiente palabra más probable dado un contexto
