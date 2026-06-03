@@ -12,23 +12,41 @@ Flujo:
                                                   ──► texto reconocido
 """
 
+import os
+import tempfile
+os.environ['NUMBA_CACHE_DIR'] = tempfile.gettempdir()
+
 import pickle
 import math
 import numpy as np
 import librosa
 from pathlib import Path
+from LanguageModel import HMMLenguaje, pos_tag
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Carga de modelos
 # ──────────────────────────────────────────────────────────────────────────────
 
-def cargar_modelos(ruta_acustico: str, ruta_markov: str):
+_pos_cache = {}
+
+def pos_tag_cached(palabra: str) -> str:
+    palabra_up = palabra.upper()
+    if palabra_up not in _pos_cache:
+        _pos_cache[palabra_up] = pos_tag(palabra_up)
+    return _pos_cache[palabra_up]
+
+
+def cargar_modelos(ruta_acustico: str, RUTA_HMM: str):
+    import sys
+    from LanguageModel import HMMLenguaje
+    sys.modules['__main__'].HMMLenguaje = HMMLenguaje
+
     with open(ruta_acustico, "rb") as f:
         inventario = pickle.load(f)
-    with open(ruta_markov, "rb") as f:
-        markov = pickle.load(f)
-    return inventario, markov
+    with open(RUTA_HMM, "rb") as f:
+        hmm = pickle.load(f)
+    return inventario, hmm
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -59,6 +77,7 @@ def extraer_mfcc(audio: np.ndarray, sr: int = 16_000) -> np.ndarray:
     try:
         from AcusticFrontEnd import AcusticFrontEnd  # type: ignore
         mfccs = AcusticFrontEnd(audio)
+        print("Usando AcusticFrontEnd")
     except ImportError:
         static_mfcc = librosa.feature.mfcc(
             y=audio, sr=sr,
@@ -68,6 +87,7 @@ def extraer_mfcc(audio: np.ndarray, sr: int = 16_000) -> np.ndarray:
             win_length=400,
             window="hamming",
         ).T  # (T, 13)
+        print("Usando librosa")
         delta = _calcular_deltas_fallback(static_mfcc)
         delta_delta = _calcular_deltas_fallback(delta)
         mfccs = np.hstack((static_mfcc, delta, delta_delta))
@@ -75,7 +95,13 @@ def extraer_mfcc(audio: np.ndarray, sr: int = 16_000) -> np.ndarray:
 
 
 def cargar_audio(ruta: str, sr: int = 16_000) -> np.ndarray:
-    audio, _ = librosa.load(ruta, sr=sr, mono=True)
+    try:
+        print("Cargando audio")
+        audio, _ = librosa.load(ruta, sr=sr, mono=True)
+    except Exception as e:
+        print(f"Error al cargar el audio: {e}")
+        return None
+
     return audio
 
 
@@ -83,17 +109,31 @@ def cargar_audio(ruta: str, sr: int = 16_000) -> np.ndarray:
 # Emisión log-gaussiana  (vectorizada, estable)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _log_emision(obs: np.ndarray, means: np.ndarray, vars_: np.ndarray) -> np.ndarray:
+def _gmm_log_emission(obs: np.ndarray, weights_list: list, means_list: list, vars_list: list) -> np.ndarray:
     """
-    obs    : (T, D)
-    means  : (N, D)   — N estados del HMM concatenado
-    vars_  : (N, D)
-    return : (T, N)   log P(obs_t | estado_n)
+    obs           : (T, D)
+    weights_list  : lista de N arrays (K,)   — pesos de mezcla por estado
+    means_list    : lista de N arrays (K, D) — medias por estado
+    vars_list     : lista de N arrays (K, D) — varianzas por estado
+    Retorna log_B : (T, N)  log-probabilidad de emisión por frame y estado
     """
-    vars_ = np.maximum(vars_, 1e-6)
-    diff  = obs[:, np.newaxis, :] - means[np.newaxis, :, :]   # (T, N, D)
-    log_b = -0.5 * (np.log(2.0 * np.pi * vars_) + diff ** 2 / vars_)
-    return log_b.sum(axis=2)                                   # (T, N)
+    T = len(obs)
+    N = len(weights_list)
+    log_B = np.full((T, N), -np.inf)
+    for n in range(N):
+        w = weights_list[n]                            # (K,)
+        m = means_list[n]                              # (K, D)
+        v = np.maximum(vars_list[n], 1e-6)             # (K, D)
+        diff = obs[:, np.newaxis, :] - m[np.newaxis, :, :]   # (T, K, D)
+        log_gauss = -0.5 * (np.sum(np.log(2.0 * np.pi * v), axis=1)
+                            + np.sum(diff**2 / v, axis=2))  # (T, K)
+        log_wk = np.log(np.maximum(w, 1e-300))         # (K,)
+        log_comp = log_gauss + log_wk[np.newaxis, :]   # (T, K)
+        max_lc   = log_comp.max(axis=1, keepdims=True)
+        log_B[:, n] = (max_lc[:, 0]
+                       + np.log(np.sum(np.exp(log_comp - max_lc), axis=1)
+                                + 1e-300))
+    return log_B
 
 
 def _viterbi_phone_loop(
@@ -110,14 +150,13 @@ def _viterbi_phone_loop(
     P = len(fonemas_unicos)
     N_estados = P * 3
 
-    # Construir medias y varianzas
-    all_means = []
-    all_vars = []
+    # Construir pesos, medias y varianzas GMM de todos los estados
+    all_weights, all_means, all_vars = [], [], []
     for f in fonemas_unicos:
-        all_means.extend(inventario[f]["means"])
-        all_vars.extend(inventario[f]["vars"])
-    means_a = np.array(all_means, dtype=np.float64)
-    vars_a = np.maximum(np.array(all_vars, dtype=np.float64), 1e-6)
+        for s in range(3):
+            all_weights.append(np.array(inventario[f]['weights'][s], dtype=np.float64))
+            all_means.append(np.array(inventario[f]['means'][s],     dtype=np.float64))
+            all_vars.append(np.array(inventario[f]['vars'][s],       dtype=np.float64))
 
     # Matriz de transiciones ergódica
     A = np.full((N_estados, N_estados), -np.inf)
@@ -136,7 +175,7 @@ def _viterbi_phone_loop(
         for dest_idx in range(P):
             A[offset + 2, dest_idx * 3] = math.log(0.5 / P) + log_ins_pen
 
-    log_B = _log_emision(obs, means_a, vars_a)
+    log_B = _gmm_log_emission(obs, all_weights, all_means, all_vars)
     log_B -= log_B.max(axis=1, keepdims=True)
 
     pi = np.full(N_estados, -np.inf)
@@ -175,7 +214,7 @@ def _viterbi_phone_loop(
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _viterbi_fonemico(
-    obs:       np.ndarray,        # (T, 13)
+    obs:       np.ndarray,        # (T, 39)
     fonemas:   list[str],         # secuencia de fonemas a reconocer
     inventario: dict,             # modelo acústico
     log_ins_pen: float = -10.0,   # penalización de inserción entre fonemas
@@ -192,16 +231,16 @@ def _viterbi_fonemico(
     N_f       = len(fonemas)
     N_estados = N_f * 3          # 3 estados Bakis por fonema
 
-    # ── Construir matrices del HMM concatenado ──
-    all_means = []
-    all_vars  = []
+    # ── Construir matrices del HMM concatenado para GMM ──
+    all_weights = []
+    all_means   = []
+    all_vars    = []
     for f in fonemas:
         hmm = inventario[f]
-        all_means.extend(hmm["means"])   # 3 filas de (13,)
-        all_vars.extend(hmm["vars"])
-
-    means_a = np.array(all_means, dtype=np.float64)   # (N_estados, 13)
-    vars_a  = np.array(all_vars,  dtype=np.float64)
+        for s in range(3):
+            all_weights.append(np.array(hmm["weights"][s], dtype=np.float64))
+            all_means.append(np.array(hmm["means"][s],   dtype=np.float64))
+            all_vars.append(np.array(hmm["vars"][s],     dtype=np.float64))
 
     # Matriz de transición del HMM concatenado
     A = np.full((N_estados, N_estados), -np.inf)
@@ -217,7 +256,7 @@ def _viterbi_fonemico(
             A[offset + 2, offset + 3] = log_ins_pen  # penalización controlada
 
     # ── Log-emisión para todos los frames y estados ──
-    log_B = _log_emision(obs, means_a, vars_a)           # (T, N_estados)
+    log_B = _gmm_log_emission(obs, all_weights, all_means, all_vars)           # (T, N_estados)
 
     # Normalizar por fila (estabilidad numérica)
     log_B -= log_B.max(axis=1, keepdims=True)
@@ -369,29 +408,62 @@ def _alineacion_a_palabras(
 # Rescoring con modelo de Markov (bigrama)
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _log_prob_bigrama(
+def obtener_candidatos(anterior: str, hmm: HMMLenguaje, lexico: dict, top_n: int = 50) -> list[str]:
+    """
+    Retorna las palabras candidatas más probables a seguir a 'anterior'
+    según las transiciones de POS y emisiones del modelo de lenguaje.
+    """
+    if anterior == "<s>":
+        pos_prev = None
+    else:
+        pos_prev = pos_tag_cached(anterior)
+    
+    scores = {}
+    for pos in hmm.estados:
+        if pos_prev is None:
+            p_trans = hmm.pi.get(pos, 1e-10)
+        else:
+            p_trans = hmm.A.get(pos_prev, {}).get(pos, 1e-10)
+            
+        if p_trans < 1e-5:
+            continue
+            
+        emisiones = hmm.B.get(pos, {})
+        for palabra in emisiones.keys():
+            if palabra not in lexico:
+                continue
+            if palabra not in scores:
+                p_word = hmm.prob_palabra(palabra, pos_anterior=pos_prev)
+                scores[palabra] = p_word
+                
+    sorted_cand = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+    candidatas = [w for w, _ in sorted_cand[:top_n]]
+    if not candidatas:
+        candidatas = list(lexico.keys())[:top_n]
+    return candidatas
+
+
+def _log_prob_hmm(
     palabras: list[str],
-    markov:   dict,
-    lambda_lm: float = 0.3,     # peso del modelo de lenguaje
-    unk_log_prob: float = -20.0,
+    hmm:      HMMLenguaje,
+    lambda_lm: float = 0.3,
 ) -> float:
     """
-    Calcula log P(palabras) según el bigrama.
-    Retorna la suma de log-probabilidades.
+    Calcula log P(palabras) usando el HMM de lenguaje (POS bigrama).
     """
-    score    = 0.0
-    anterior = "<s>"
-    for palabra in palabras:
-        if anterior in markov and palabra in markov[anterior]:
-            p = markov[anterior][palabra]["probabilidad"]
-            score += math.log(max(p, 1e-20))
-        else:
-            score += unk_log_prob
-        anterior = palabra
-    # Probabilidad del fin de secuencia
-    if anterior in markov and "</s>" in markov[anterior]:
-        p = markov[anterior]["</s>"]["probabilidad"]
+    if not palabras:
+        return 0.0
+    
+    # Primera palabra
+    p_init = hmm.prob_palabra(palabras[0], pos_anterior=None)
+    score = math.log(max(p_init, 1e-20))
+    
+    # Resto de palabras
+    for i in range(1, len(palabras)):
+        pos_prev = pos_tag_cached(palabras[i-1])
+        p = hmm.prob_palabra(palabras[i], pos_anterior=pos_prev)
         score += math.log(max(p, 1e-20))
+        
     return score * lambda_lm
 
 
@@ -402,7 +474,7 @@ def _log_prob_bigrama(
 def reconocer(
     ruta_audio:     str,
     inventario:     dict,
-    markov:         dict,
+    hmm:            HMMLenguaje,
     lexico:         dict,
     fonemas_unicos: list[str] | None = None,
     lambda_lm:      float = 0.3,
@@ -410,16 +482,6 @@ def reconocer(
 ) -> str:
     """
     Reconoce el habla en `ruta_audio` y devuelve el texto transcrito.
-
-    Parámetros
-    ----------
-    ruta_audio     : ruta al archivo de audio (.wav / .mp3 / .ogg / etc.)
-    inventario     : modelo acústico cargado con cargar_modelos()
-    markov         : modelo de Markov cargado con cargar_modelos()
-    lexico         : léxico cargado con cargar_lexico()
-    fonemas_unicos : lista de fonemas válidos (opcional; se infiere del inventario)
-    lambda_lm      : peso del modelo de lenguaje en el rescoring [0, 1]
-    verbose        : imprime información de diagnóstico
     """
     if fonemas_unicos is None:
         fonemas_unicos = list(inventario.keys())
@@ -457,13 +519,13 @@ def reconocer(
     if verbose:
         print(f"      Hipótesis inicial: {' '.join(palabras)}")
 
-    # ── 4. Rescoring con modelo de Markov ─────────────────────────────────────
+    # ── 4. Rescoring con modelo de lenguaje (HMM) ─────────────────────────────
     if verbose:
-        print("[4/4] Rescoring con modelo de Markov...")
+        print("[4/4] Rescoring con modelo de lenguaje (HMM)...")
 
     # Si el léxico produjo palabras, calcular score LM
     if palabras:
-        score_lm = _log_prob_bigrama(palabras, markov, lambda_lm)
+        score_lm = _log_prob_hmm(palabras, hmm, lambda_lm)
         if verbose:
             print(f"      Score LM: {score_lm:.4f}")
     else:
@@ -472,7 +534,7 @@ def reconocer(
 
     resultado = " ".join(palabras)
     if verbose:
-        print(f"\n  ▶ Transcripción: '{resultado}'\n")
+        print(f"\n  > Transcripción: '{resultado}'\n")
     return resultado
 
 
@@ -483,7 +545,7 @@ def reconocer(
 def reconocer_guiado(
     ruta_audio:  str,
     inventario:  dict,
-    markov:      dict,
+    hmm:         HMMLenguaje,
     lexico:      dict,
     beam_size:   int   = 10,
     lambda_lm:   float = 0.5,
@@ -492,13 +554,6 @@ def reconocer_guiado(
 ) -> str:
     """
     Decodificación con beam search a nivel de palabra.
-
-    En cada paso expande las `beam_size` hipótesis más probables añadiendo
-    una nueva palabra del léxico. El score combinado es:
-
-        score = score_acústico + lambda_lm * score_LM
-
-    Esta función es más lenta pero más precisa que reconocer().
     """
     if verbose:
         print(f"[Guiado] Cargando audio: {ruta_audio}")
@@ -509,7 +564,6 @@ def reconocer_guiado(
         print(f"         Frames: {T}")
 
     # Pre-calcular score acústico para cada palabra del léxico
-    # score_acustico[palabra] = log-verosimilitud del Viterbi de esa palabra
     if verbose:
         print("         Pre-calculando scores acústicos por palabra...")
 
@@ -527,7 +581,6 @@ def reconocer_guiado(
         return sc
 
     # Beam: lista de (score_total, palabras, frame_actual)
-    # Empieza con hipótesis vacía
     beam = [(0.0, [], 0)]
 
     for step in range(max_palabras):
@@ -535,11 +588,8 @@ def reconocer_guiado(
         for score_total, palabras_hasta_ahora, frame_inicio in beam:
             anterior = palabras_hasta_ahora[-1] if palabras_hasta_ahora else "<s>"
 
-            # Candidatos del modelo de Markov
-            if anterior in markov:
-                candidatos = list(markov[anterior].keys())
-            else:
-                candidatos = list(lexico.keys())[:beam_size * 5]
+            # Obtener candidatos basados en el modelo de lenguaje
+            candidatos = obtener_candidatos(anterior, hmm, lexico, top_n=beam_size * 5)
 
             for palabra in candidatos:
                 if palabra in ("</s>", "<s>"):
@@ -548,11 +598,16 @@ def reconocer_guiado(
                     continue
 
                 sc_ac = score_palabra(palabra)
-                sc_lm = math.log(
-                    max(markov.get(anterior, {}).get(
-                        palabra, {"probabilidad": 1e-20}
-                    )["probabilidad"], 1e-20)
-                )
+                
+                # Calcular probabilidad del lenguaje P(palabra | anterior)
+                if anterior == "<s>":
+                    p_lm = hmm.prob_palabra(palabra, pos_anterior=None)
+                else:
+                    pos_prev = pos_tag_cached(anterior)
+                    p_lm = hmm.prob_palabra(palabra, pos_anterior=pos_prev)
+                
+                sc_lm = math.log(max(p_lm, 1e-20))
+                
                 nuevo_score = score_total + sc_ac + lambda_lm * sc_lm
                 nuevas.append((nuevo_score, palabras_hasta_ahora + [palabra], 0))
 
@@ -567,14 +622,10 @@ def reconocer_guiado(
             top = beam[0]
             print(f"         Paso {step+1}: '{' '.join(top[1])}'  score={top[0]:.2f}")
 
-        # Condición de parada: la mejor hipótesis termina con </s>
-        if beam[0][1] and beam[0][1][-1] == "</s>":
-            break
-
     mejor = beam[0][1] if beam else []
     resultado = " ".join(mejor)
     if verbose:
-        print(f"\n  ▶ Transcripción guiada: '{resultado}'\n")
+        print(f"\n  > Transcripción guiada: '{resultado}'\n")
     return resultado
 
 
@@ -584,34 +635,34 @@ def reconocer_guiado(
 
 def predecir_siguiente(
     palabras_previas: list[str],
-    markov: dict,
+    hmm: HMMLenguaje,
     top_n: int = 5,
 ) -> list[tuple[str, float]]:
     """
     Dado un contexto (lista de palabras previas), devuelve las `top_n`
-    palabras siguientes más probables según el bigrama.
-
-    Ejemplo:
-        predecir_siguiente(["EL", "GATO"], markov, top_n=3)
-        # [('COME', 0.42), ('DUERME', 0.18), ('CORRE', 0.09)]
+    palabras siguientes más probables según el HMM de lenguaje.
     """
     anterior = palabras_previas[-1].upper() if palabras_previas else "<s>"
-    # Preservar tokens especiales tal como están en el modelo
-    if anterior not in markov and anterior.lower() in ("<s>", "</s>"):
-        anterior = anterior.lower()
-    if anterior not in markov:
-        return []
-    candidatos = [
-        (w, d["probabilidad"])
-        for w, d in markov[anterior].items()
-        if w not in ("</s>", "<s>")
-    ]
+    if anterior == "<s>":
+        pos_prev = None
+    else:
+        pos_prev = pos_tag_cached(anterior)
+        
+    scores = {}
+    for pos in hmm.estados:
+        emisiones = hmm.B.get(pos, {})
+        for palabra in emisiones.keys():
+            if palabra not in scores:
+                p_word = hmm.prob_palabra(palabra, pos_anterior=pos_prev)
+                scores[palabra] = p_word
+                
+    candidatos = list(scores.items())
     candidatos.sort(key=lambda x: -x[1])
     return candidatos[:top_n]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CLI  —  uso directo: python Viterbi.py audio.wav
+# CLI  —  uso directo: python Decoder.py audio.wav
 # ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -619,30 +670,30 @@ if __name__ == "__main__":
 
     # ── Rutas por defecto ──
     RUTA_ACUSTICO = "modelo_acustico.pkl"
-    RUTA_MARKOV   = "modelo_markov.pkl"
+    RUTA_HMM      = "hmm_lenguaje.pkl"
     RUTA_LEXICO   = "lexicon.csv"
 
     if len(sys.argv) < 2:
-        print("Uso: python Viterbi.py <audio> [acustico.pkl] [markov.pkl] [lexicon.csv]")
+        print("Uso: python Decoder.py <audio> [acustico.pkl] [hmm_lenguaje.pkl] [lexicon.csv]")
         print()
         print("Ejemplo:")
-        print("  python Viterbi.py mi_audio.wav")
-        print("  python Viterbi.py mi_audio.wav modelo_acustico.pkl modelo_markov.pkl lexicon.csv")
+        print("  python Decoder.py mi_audio.wav")
+        print("  python Decoder.py mi_audio.wav modelo_acustico.pkl hmm_lenguaje.pkl lexicon.csv")
         sys.exit(1)
 
     ruta_audio = sys.argv[1]
     if len(sys.argv) > 2:
         RUTA_ACUSTICO = sys.argv[2]
     if len(sys.argv) > 3:
-        RUTA_MARKOV = sys.argv[3]
+        RUTA_HMM = sys.argv[3]
     if len(sys.argv) > 4:
         RUTA_LEXICO = sys.argv[4]
 
     print("Cargando modelos...")
-    inventario, markov = cargar_modelos(RUTA_ACUSTICO, RUTA_MARKOV)
+    inventario, hmm = cargar_modelos(RUTA_ACUSTICO, RUTA_HMM)
     lexico = cargar_lexico(RUTA_LEXICO)
     print(f"  Fonemas  : {len(inventario)}")
-    print(f"  Palabras en Markov: {len(markov)}")
+    print(f"  Palabras en HMM: {len(hmm.vocabulario)}")
     print(f"  Palabras en léxico: {len(lexico)}")
     print()
 
@@ -650,7 +701,7 @@ if __name__ == "__main__":
     texto = reconocer(
         ruta_audio  = ruta_audio,
         inventario  = inventario,
-        markov      = markov,
+        hmm         = hmm,
         lexico      = lexico,
         lambda_lm   = 0.3,
         verbose     = True,
@@ -661,5 +712,5 @@ if __name__ == "__main__":
     palabras = texto.split()
     if palabras:
         print(f"\nSiguiente palabra más probable después de '{palabras[-1]}':")
-        for w, p in predecir_siguiente(palabras, markov, top_n=5):
+        for w, p in predecir_siguiente(palabras, hmm, top_n=5):
             print(f"  {w:<20} p={p:.4f}")
