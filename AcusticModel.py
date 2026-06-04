@@ -11,7 +11,6 @@ import librosa
 import ast
 from multiprocessing import Pool, cpu_count
 
-# ── PyTorch y detección de CUDA ──
 try:
     import torch
     GPU_AVAILABLE = torch.cuda.is_available()
@@ -108,17 +107,6 @@ def texto_a_secuencia(texto: str, lexico: dict, fonemas_validos: set) -> list:
 # ─────────────────────────────────────────────────────────────────────────────
 # VAD — Voice Activity Detection por energía de frame
 #
-# Cómo funciona:
-#   1. Calcula la energía RMS de cada frame MFCC (coeficiente 0 ≈ log-energía)
-#   2. Umbral = percentil P de la distribución de energías del audio
-#   3. Frames bajo el umbral → silencio; sobre el umbral → habla
-#   4. Aplica suavizado mínimo: segmentos de habla/silencio muy cortos
-#      se fusionan con su vecino para evitar fragmentación excesiva
-#
-# Por qué es importante para el entrenamiento:
-#   - SIL recibe frames de pausas reales → aprende la distribución del silencio
-#   - Los fonemas reciben frames limpios de habla → mejor alineación Baum-Welch
-#   - Reduce la longitud efectiva del HMM concatenado → menos overflow numérico
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _vad_segmentar(mfccs: np.ndarray) -> list[tuple[int, int, bool]]:
@@ -143,7 +131,7 @@ def _vad_segmentar(mfccs: np.ndarray) -> list[tuple[int, int, bool]]:
     if T == 0:
         return []
 
-    # Energía = norma L2 del vector MFCC completo (robusto entre frontends)
+    # Energía = norma L2 del vector MFCC completo
     energia  = np.linalg.norm(mfccs, axis=1).astype(np.float64)
     umbral   = np.percentile(energia, VAD_PERCENTIL)
     es_habla = energia > umbral
@@ -201,7 +189,6 @@ def _extraer_segmentos_habla(mfccs: np.ndarray,
         ini_ctx = max(0, ini - sil_frames)
         fin_ctx = min(T, fin + sil_frames)
         resultado.append(mfccs[ini_ctx:fin_ctx])
-    # Si el VAD no encontró ningún segmento de habla, devolver todo el audio
     return resultado if resultado else [mfccs]
 
 
@@ -387,13 +374,6 @@ def _acumular_cpu(mfccs, gamma, r, secuencia, fonemas_unicos, dimensiones_mfcc):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Worker CPU — Baum-Welch por SEGMENTO de habla (con VAD)
-#
-# Diferencia clave respecto a la versión anterior:
-#   ANTES: Viterbi/F-B sobre el audio completo (incluye silencios)
-#   AHORA: VAD segmenta el audio → F-B por cada segmento de habla
-#          SIL recibe frames de silencio reales por separado
-#
-# Cada segmento tiene su propia secuencia fonémica proporcional a su longitud.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _worker_cpu_fb(args):
@@ -431,7 +411,7 @@ def _worker_cpu_fb(args):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Funciones HMM en GPU (PyTorch CUDA)
+# Funciones HMM en GPU
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _gmm_log_emission_gpu(obs_t, weights_t, means_t, vars_t):
@@ -639,12 +619,6 @@ def _delta_means(inv_anterior, inv_nuevo, fonemas_unicos):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Viterbi fonémico con VAD
-#
-# Diferencia respecto a la versión anterior:
-#   ANTES: Viterbi sobre el audio completo
-#   AHORA: VAD segmenta → Viterbi por segmento de habla → concatena alineación
-#
-# Esto es lo que permite reconocer oraciones completas correctamente.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _viterbi_segmento(obs, fonemas, inventario):
@@ -732,7 +706,7 @@ def _viterbi_con_vad(obs, fonemas, inventario):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Segmentación de alineación fonémica → palabras (DP)
+# Segmentación de alineación fonémica → palabras
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _alineacion_a_palabras(alineacion, lexico):
@@ -947,7 +921,6 @@ def validar(inventario, lexico, fonemas_unicos,
     else:
         print(f"\n  [Validación] Usando caché ({len(_cache_resultados_val_io)} audios, sin volver a cargar).")
 
-    # ── Snapshot del inventario y reconocimiento ───────────────────────────────
     inventario_snap = {
         f: {k: inventario[f][k].copy() for k in ('weights','means','vars','trans')}
         for f in fonemas_unicos
@@ -988,8 +961,6 @@ def Entrenamiento():
     archivo_val    = "./ds/cv-corpus-25.0-2026-03-09/es/test.tsv"
     carpeta_audios = Path("./ds/cv-corpus-25.0-2026-03-09/es/clips")
 
-    # Cargar el corpus COMPLETO de entrenamiento (sin truncar).
-    # MAX_LENGTH audios serán seleccionados en cada iteración para variabilidad.
     metadata = pd.read_csv(
         archivo, sep='\t',
         usecols=['path', 'sentence'],

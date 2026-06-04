@@ -1,10 +1,7 @@
 import numpy as np
 # Pre-énfasis estándar — no requiere scipy.signal
 
-# ── Intentar usar CuPy (GPU); si no está disponible, caer en NumPy (CPU) ──
-# ── Intentar usar CuPy (GPU); si no está disponible, caer en NumPy (CPU) ──
-# Se captura Exception (no solo ImportError) para manejar el fallo de DLLs
-# de CUDA en procesos hijos de multiprocessing en Windows (OSError/DLL error).
+
 from scipy.fft import fft, dct
 
 CUDA_AVAILABLE = False
@@ -29,7 +26,7 @@ def PreEmphasis(inputSignal, fs):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Windowing vectorizado  (stride tricks en CPU → sube a GPU)
+# Windowing vectorizado 
 # ──────────────────────────────────────────────────────────────────────────────
 
 def windowing_cpu(inputData, fs):
@@ -49,7 +46,7 @@ def windowing_cpu(inputData, fs):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Mel filter bank  (construido una sola vez en CPU, luego sube a GPU)
+# Mel filter bank  
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _mel(f): return 2595 * np.log10(1 + f / 700)
@@ -75,7 +72,7 @@ def mel_filter_bank(n_filters, N, fs):
         if len(j_dn) and right != center:
             fb[i-1, j_dn] = (right - j_dn) / (right - center)
 
-    return fb   # (n_filters, half_n)  CPU float32
+    return fb   
 
 
 def calcular_deltas(mfcc: np.ndarray, width: int = 5) -> np.ndarray:
@@ -135,7 +132,6 @@ def AcusticFrontEnd(inputSignal, fs=16000):
 
     features = np.hstack((static_mfcc, delta, delta_delta))
 
-    # ── CMVN por utterance ────────────────────────────────────────────────────
     # Resta la media y divide por la desviación estándar de cada coeficiente,
     # calculadas sobre todos los frames del utterance. Hace las features
     # robustas a variaciones de canal y nivel de grabación.

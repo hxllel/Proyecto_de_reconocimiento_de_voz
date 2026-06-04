@@ -1,16 +1,4 @@
-"""
-Viterbi.py  —  Decodificador de voz para español
-=================================================
-Usa:
-  • modelo_acustico.pkl  — HMMs por fonema (25 fonemas, 3 estados/fonema)
-  • modelo_markov.pkl    — Bigrama de palabras (probabilidades lineales)
-  • lexicon.csv          — Mapeo palabra → secuencia de fonemas
 
-Flujo:
-  audio (wav/mp3) ──► MFCCs ──► Viterbi fonémico ──► búsqueda en léxico
-                                                  ──► rescoring con bigrama
-                                                  ──► texto reconocido
-"""
 
 import os
 import tempfile
@@ -50,9 +38,7 @@ def cargar_modelos(ruta_acustico: str, RUTA_HMM: str):
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Frontend acústico  (idéntico al que se usó en entrenamiento)
-# Intenta importar AcusticFrontEnd del proyecto; si no está disponible,
-# usa librosa directamente con los mismos parámetros.
+# Frontend acústico 
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _calcular_deltas_fallback(mfcc: np.ndarray, width: int = 5) -> np.ndarray:
@@ -106,7 +92,7 @@ def cargar_audio(ruta: str, sr: int = 16_000) -> np.ndarray:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Emisión log-gaussiana  (vectorizada, estable)
+# Emisión log-gaussiana - vectorizada
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _gmm_log_emission(obs: np.ndarray, weights_list: list, means_list: list, vars_list: list) -> np.ndarray:
@@ -210,7 +196,7 @@ def _viterbi_phone_loop(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Viterbi fonémico  —  nivel de estado HMM
+# Viterbi fonémico
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _viterbi_fonemico(
@@ -600,9 +586,6 @@ def reconocer_guiado(
     n = len(fonemas_seq)
 
     # ── 2. Mapa fonema → frames: estimar cuántos frames corresponden
-    #       a cada posición de la secuencia colapsada ────────────────────────
-    # Contar cuántos frames de la alineación original pertenecen a cada
-    # emisión del fonema colapsado → nos da límites de frames por fonema.
     frame_boundaries = []   # frame_boundaries[i] = (frame_ini, frame_fin) del fonema i
     col_idx = 0             # índice en fonemas_seq
     run_start = 0
@@ -672,8 +655,6 @@ def reconocer_guiado(
         return dp[lb]
 
     # ── 5. Beam Search DP ──────────────────────────────────────────────────
-    # Estado: (costo_acumulado, n_palabras, lista_palabras)
-    # beam[i] = lista de estados que llegan a la posición fonémica i
     if verbose:
         print(f"         Beam Search con scores AM+LM (beam={beam_size}, tol={tol})...")
 
@@ -874,7 +855,7 @@ def predecir_siguiente(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# CLI  —  uso directo: python Decoder.py audio.wav
+# CLI 
 # ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":

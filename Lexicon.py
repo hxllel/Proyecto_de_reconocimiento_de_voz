@@ -6,26 +6,7 @@ import unicodedata
 
 
 def normalizar_texto(texto):
-    """
-    Normalización unificada de texto — misma función usada en
-    Lexicon.py (construcción), AcusticModel.py (entrenamiento)
-    y Viterbi.py (inferencia).
 
-    Qué hace:
-      - Unicode NFC: compone caracteres compuestos (e + ́ → é)
-      - Mayúsculas
-      - Conserva acentos (Á É Í Ó Ú Ü) y Ñ: son fonémicamente
-        relevantes en español (sí ≠ si, año ≠ ano)
-      - Elimina todo lo que no sea letra española ni espacio:
-        puntuación, guiones, apóstrofes, símbolos Unicode raros
-      - Colapsa espacios múltiples
-
-    Por qué conservar acentos en vez de quitarlos:
-      La versión anterior hacía Á→A, lo que causaba que CAFÉ en el
-      léxico quedara como CAFE mientras el corpus normalizado nuevo
-      lo dejaba como CAFÉ → missmatch silencioso en el lookup.
-      Conservar acentos elimina esa ambigüedad.
-    """
     if not isinstance(texto, str):
         return ""
     texto = unicodedata.normalize("NFC", texto)
@@ -35,7 +16,6 @@ def normalizar_texto(texto):
     return texto.strip()
 
 
-# Alias para compatibilidad con código existente que llame a limpiar_texto
 limpiar_texto = normalizar_texto
 
 
