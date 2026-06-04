@@ -8,7 +8,6 @@ import numpy as np
 nltk.download('averaged_perceptron_tagger_eng', quiet=True)
 nltk.download('punkt', quiet=True)
 
-# ── utilidades ────────────────────────────────────────────────────────────────
 
 def limpiar_texto(texto: str) -> str:
     texto = texto.upper()
@@ -31,7 +30,6 @@ def cargar_corpus(archivo: str) -> list[str]:
 
 # ── etiquetado POS ────────────────────────────────────────────────────────────
 
-# Mapa reducido: colapsa las ~36 etiquetas Penn a 8 categorías propias del español
 _POS_MAP = {
     "NN":"SUST", "NNS":"SUST", "NNP":"PROP", "NNPS":"PROP",
     "VB":"VERB", "VBD":"VERB", "VBG":"VERB", "VBN":"VERB",
@@ -51,18 +49,7 @@ def pos_tag(palabra: str) -> str:
 # ── HMM ──────────────────────────────────────────────────────────────────────
 
 class HMMLenguaje:
-    """
-    HMM bigrama para modelado de lenguaje en ASR.
 
-    Estados ocultos : etiquetas POS  (ej. SUST, VERB, ADJ…)
-    Observaciones   : palabras del vocabulario
-
-    Parámetros
-    ----------
-    A  : P(pos_t | pos_{t-1})          — matriz de transición
-    B  : P(palabra | pos)              — matriz de emisión
-    pi : P(pos_0)                      — distribución inicial
-    """
 
     # tokens especiales
     START = "<s>"
